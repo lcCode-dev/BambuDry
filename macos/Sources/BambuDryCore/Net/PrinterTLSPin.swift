@@ -139,15 +139,15 @@ enum PrinterTLSPin {
     }
 
     static func leafCertificateDER(in trust: SecTrust) -> Data? {
-        let chain = SecTrustCopyCertificateChain(trust)
+        // A missing chain is unreadable. CFArrayGetCount crashes on NULL, so
+        // refuse the peer instead of falling through when the copy fails.
+        guard let chain = SecTrustCopyCertificateChain(trust) as CFArray? else { return nil }
         if let certificates = chain as? [SecCertificate], let leaf = certificates.first {
             return SecCertificateCopyData(leaf) as Data
         }
         // Index 0 is the leaf. Fall back to the CF array when Swift bridging
-        // does not produce `[SecCertificate]` — a failed cast must not look
-        // like "no certificate", which would skip the pin.
-        let count = CFArrayGetCount(chain)
-        guard count > 0, let raw = CFArrayGetValueAtIndex(chain, 0) else { return nil }
+        // does not produce `[SecCertificate]`.
+        guard CFArrayGetCount(chain) > 0, let raw = CFArrayGetValueAtIndex(chain, 0) else { return nil }
         let leaf = Unmanaged<SecCertificate>.fromOpaque(raw).takeUnretainedValue()
         return SecCertificateCopyData(leaf) as Data
     }
