@@ -80,12 +80,13 @@ final class AppModel: ObservableObject {
             if !policyMayPersist {
                 // The form was filled from the disabled fallback. Keep the
                 // stored heater policy and only update identity plus the code.
+                // Do not mark that fallback safe to persist until both writes
+                // succeed and `config` holds the policy that was written.
                 switch try Storage.storedCommandPolicy(forSerial: updated.serial) {
                 case .missing:
-                    policyMayPersist = true
+                    break
                 case .loaded(let policy):
                     updated.apply(policy)
-                    policyMayPersist = true
                 }
             }
             // The access code and the heater flags are one Keychain item.
@@ -97,6 +98,7 @@ final class AppModel: ObservableObject {
                 amsSettings: updated.amsSettings), forSerial: updated.serial)
             try Storage.saveConfig(updated)
             self.config = updated
+            self.policyMayPersist = true
             self.settingsError = nil
             stop()
             start()
