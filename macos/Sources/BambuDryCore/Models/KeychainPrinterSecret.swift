@@ -46,6 +46,17 @@ public enum PrinterSecretLookup: Equatable, Sendable {
     case found(KeychainPrinterSecret)
 }
 
+/// Heater policy resolved at launch, and whether it is safe to write back.
+public struct LaunchHeaterState: Equatable, Sendable {
+    public var policy: HeaterCommandPolicy
+    public var mayPersist: Bool
+
+    public init(policy: HeaterCommandPolicy, mayPersist: Bool) {
+        self.policy = policy
+        self.mayPersist = mayPersist
+    }
+}
+
 public enum PrinterSecretLookupFailure: Error, Equatable, LocalizedError {
     case unavailable(status: Int32)
     case undecodable
@@ -108,11 +119,6 @@ public enum KeychainPrinterSecret: Equatable, Sendable {
         return try JSONEncoder().encode(envelope)
     }
 
-    /// Policy that may gate heater commands.
-    ///
-    /// Disk settings are intentionally not an argument. A missing secret, a
-    /// legacy access-code item, or an unrecognized payload all yield auto-dry
-    /// off. Only a versioned record written by this app can enable drying.
     /// Classify a Keychain read. `itemNotFound` and `success` are the Security
     /// status codes; this package does not import Security.
     public static func interpretKeychainRead(
@@ -131,6 +137,29 @@ public enum KeychainPrinterSecret: Equatable, Sendable {
         return .failure(.unavailable(status: status))
     }
 
+    /// What launch may do with a Keychain read.
+    ///
+    /// A failed read still yields auto-dry off for this session, but
+    /// `mayPersist` is false. Writing that fallback back would replace a real
+    /// record once the Keychain can be read again.
+    public static func launchHeaterState(
+        lookup: Result<PrinterSecretLookup, PrinterSecretLookupFailure>
+    ) -> LaunchHeaterState {
+        switch lookup {
+        case .success(.missing):
+            return LaunchHeaterState(policy: commandPolicy(from: nil), mayPersist: true)
+        case .success(.found(let secret)):
+            return LaunchHeaterState(policy: commandPolicy(from: secret), mayPersist: true)
+        case .failure:
+            return LaunchHeaterState(policy: commandPolicy(from: nil), mayPersist: false)
+        }
+    }
+
+    /// Policy that may gate heater commands.
+    ///
+    /// Disk settings are intentionally not an argument. A missing secret, a
+    /// legacy access-code item, or an unrecognized payload all yield auto-dry
+    /// off. Only a versioned record written by this app can enable drying.
     public static func commandPolicy(from secret: KeychainPrinterSecret?) -> HeaterCommandPolicy {
         switch secret {
         case .record(var record):

@@ -31,6 +31,24 @@ extension AppConfig {
     mutating func setSettings(_ s: AutoDrySettings, forAmsId id: Int) {
         amsSettings[String(id)] = s
     }
+    mutating func apply(_ policy: HeaterCommandPolicy) {
+        defaultSettings = policy.defaultSettings
+        amsSettings = policy.amsSettings
+    }
+}
+
+/// Config loaded from disk with heater policy already resolved.
+struct LoadedConfig {
+    var config: AppConfig
+    /// False when the Keychain read failed. `config`'s heater policy is a
+    /// session fallback and must not be written back over the stored record.
+    var mayPersist: Bool
+}
+
+/// Authoritative heater policy currently in the Keychain.
+enum StoredCommandPolicy {
+    case missing
+    case loaded(HeaterCommandPolicy)
 }
 
 enum Storage {
@@ -42,15 +60,37 @@ enum Storage {
         return dir.appendingPathComponent("config.json")
     }()
 
-    static func loadConfig() -> AppConfig? {
+    static func loadConfig() -> LoadedConfig? {
         guard let data = try? Data(contentsOf: configURL),
               var config = try? JSONDecoder().decode(AppConfig.self, from: data) else { return nil }
         // Heater flags in this file are a cache at best. Replace them from the
-        // Keychain before any caller can connect or publish.
-        let policy = KeychainPrinterSecret.commandPolicy(from: loadSecret(forSerial: config.serial))
-        config.defaultSettings = policy.defaultSettings
-        config.amsSettings = policy.amsSettings
-        return config
+        // Keychain before any caller can connect or publish. A failed read
+        // still forces auto-dry off, but marks the result non-persistent so
+        // launch cannot overwrite the real record once the Keychain unlocks.
+        let state: LaunchHeaterState
+        do {
+            let lookup = try readSecret(forSerial: config.serial)
+            state = KeychainPrinterSecret.launchHeaterState(lookup: .success(lookup))
+        } catch let error as PrinterSecretLookupFailure {
+            state = KeychainPrinterSecret.launchHeaterState(lookup: .failure(error))
+        } catch {
+            state = LaunchHeaterState(
+                policy: KeychainPrinterSecret.commandPolicy(from: nil),
+                mayPersist: false)
+        }
+        config.apply(state.policy)
+        return LoadedConfig(config: config, mayPersist: state.mayPersist)
+    }
+
+    /// Re-read heater policy. Throws when the Keychain cannot be read, so a
+    /// caller cannot confuse "locked" with "no record" and write defaults over it.
+    static func storedCommandPolicy(forSerial serial: String) throws -> StoredCommandPolicy {
+        switch try readSecret(forSerial: serial) {
+        case .missing:
+            return .missing
+        case .found(let secret):
+            return .loaded(KeychainPrinterSecret.commandPolicy(from: secret))
+        }
     }
 
     static func saveConfig(_ config: AppConfig) throws {

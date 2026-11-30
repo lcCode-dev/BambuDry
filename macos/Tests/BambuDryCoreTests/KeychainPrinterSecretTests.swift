@@ -118,6 +118,29 @@ final class KeychainPrinterSecretTests: XCTestCase {
         XCTAssertEqual(found, .success(.found(.legacyAccessCode("AB12CD34"))))
     }
 
+    func testUnreadableKeychainMustNotBeWrittenBack() {
+        var enabled = AutoDrySettings()
+        enabled.enabled = true
+        enabled.runDuringPrint = true
+        let record = KeychainPrinterRecord(accessCode: "AB12CD34", defaultSettings: enabled)
+
+        let readable = KeychainPrinterSecret.launchHeaterState(
+            lookup: .success(.found(.record(record))))
+        XCTAssertTrue(readable.mayPersist)
+        XCTAssertTrue(readable.policy.defaultSettings.enabled)
+        XCTAssertTrue(readable.policy.defaultSettings.runDuringPrint)
+
+        let locked = KeychainPrinterSecret.launchHeaterState(
+            lookup: .failure(.unavailable(status: -25308)))
+        XCTAssertFalse(locked.mayPersist)
+        XCTAssertFalse(locked.policy.defaultSettings.enabled)
+        XCTAssertFalse(locked.policy.defaultSettings.runDuringPrint)
+
+        let missing = KeychainPrinterSecret.launchHeaterState(lookup: .success(.missing))
+        XCTAssertTrue(missing.mayPersist)
+        XCTAssertFalse(missing.policy.defaultSettings.enabled)
+    }
+
     func testEmptyAndWhitespacePayloadsAreRejected() {
         XCTAssertNil(KeychainPrinterSecret.decode(Data()))
         XCTAssertNil(KeychainPrinterSecret.decode(Data("   ".utf8)))

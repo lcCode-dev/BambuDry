@@ -21,14 +21,18 @@ final class AppModel: ObservableObject {
     /// Set when a heater-policy edit could not be written to the Keychain.
     /// The in-memory toggle stays on the last persisted value.
     @Published var settingsError: String?
+    /// False when launch could not read the Keychain. The in-memory policy is
+    /// a disabled fallback and must not be written over the stored record.
+    private var policyMayPersist = true
 
     private var transport: LANTransport?
     private var orchestrator: Orchestrator?
     private var runTask: Task<Void, Never>?
 
     init() {
-        var loaded = Storage.loadConfig() ?? .empty
-        // `loadConfig` already replaced heater policy from the Keychain.
+        let loadedInfo = Storage.loadConfig()
+        var loaded = loadedInfo?.config ?? .empty
+        let mayPersist = loadedInfo?.mayPersist ?? true
         // Clamp again so a hand-edited record still matches the slider ranges.
         loaded.defaultSettings.sanitize()
         for (key, var s) in loaded.amsSettings {
@@ -36,9 +40,14 @@ final class AppModel: ObservableObject {
             loaded.amsSettings[key] = s
         }
         self.config = loaded
-        // Persist the resolved config. For a legacy access-code item this
-        // upgrades the Keychain record in place, with heater policy still off.
-        try? Storage.saveConfig(loaded)
+        self.policyMayPersist = mayPersist
+        if mayPersist {
+            // Persist the resolved config. For a legacy access-code item this
+            // upgrades the Keychain record in place, with heater policy still off.
+            try? Storage.saveConfig(loaded)
+        } else {
+            settingsError = "Keychain couldn’t be read. Heater settings were left unchanged."
+        }
 
         if !config.serial.isEmpty,
            !config.lanIP.isEmpty,
@@ -68,6 +77,17 @@ final class AppModel: ObservableObject {
             updated.amsSettings[key] = settings
         }
         do {
+            if !policyMayPersist {
+                // The form was filled from the disabled fallback. Keep the
+                // stored heater policy and only update identity plus the code.
+                switch try Storage.storedCommandPolicy(forSerial: updated.serial) {
+                case .missing:
+                    policyMayPersist = true
+                case .loaded(let policy):
+                    updated.apply(policy)
+                    policyMayPersist = true
+                }
+            }
             // The access code and the heater flags are one Keychain item.
             // Writing them together is what makes a later file rewrite unable
             // to enable drying without also knowing the access code.
@@ -90,33 +110,65 @@ final class AppModel: ObservableObject {
     /// The Keychain write happens before the UI or the live controller sees
     /// the change. A failed write leaves the previous policy in place and
     /// surfaces `settingsError`, so a disable cannot look saved when it was not.
-    func updateSettings(amsId: Int, _ block: (inout AutoDrySettings) -> Void) {
+    @discardableResult
+    func updateSettings(amsId: Int, _ block: (inout AutoDrySettings) -> Void) -> Bool {
         var updated = config
         var s = updated.settings(forAmsId: amsId)
         block(&s)
         updated.setSettings(s, forAmsId: amsId)
-        guard commit(updated) else { return }
+        let before = config
+        guard commit(updated) else {
+            if config != before {
+                push(config.settings(forAmsId: amsId), forAmsId: amsId)
+            }
+            return false
+        }
         // Push the change to the live orchestrator so the controller sees it
         // on the next tick — without rebuilding the whole pipeline.
-        if let orch = orchestrator {
-            Task { await orch.setSettings(s, forAmsId: amsId) }
-        }
+        push(s, forAmsId: amsId)
+        return true
     }
 
     /// Replace default settings (applied to AMS units without per-id overrides).
     func updateDefaultSettings(_ block: (inout AutoDrySettings) -> Void) {
         var updated = config
         block(&updated.defaultSettings)
-        guard commit(updated) else { return }
+        let before = config
+        guard commit(updated) else {
+            if config != before, let orch = orchestrator {
+                let restored = config.defaultSettings
+                Task { await orch.setDefaultSettings(restored) }
+            }
+            return
+        }
         let settings = updated.defaultSettings
         if let orch = orchestrator {
             Task { await orch.setDefaultSettings(settings) }
         }
     }
 
-    /// Persist heater policy, then publish it. Returns false without mutating
-    /// `config` when the Keychain update fails.
+    /// Persist heater policy, then publish it. Returns false without taking
+    /// `updated` when the Keychain update fails. A launch that never read the
+    /// Keychain reloads the stored policy instead of writing the fallback.
     private func commit(_ updated: AppConfig) -> Bool {
+        if !policyMayPersist {
+            do {
+                switch try Storage.storedCommandPolicy(forSerial: config.serial) {
+                case .missing:
+                    policyMayPersist = true
+                case .loaded(let policy):
+                    var restored = config
+                    restored.apply(policy)
+                    config = restored
+                    policyMayPersist = true
+                    settingsError = "Keychain is available again. Saved heater settings were restored. Change them again to update."
+                    return false
+                }
+            } catch {
+                settingsError = error.localizedDescription
+                return false
+            }
+        }
         do {
             try Storage.saveConfig(updated)
         } catch {
@@ -126,6 +178,11 @@ final class AppModel: ObservableObject {
         settingsError = nil
         config = updated
         return true
+    }
+
+    private func push(_ settings: AutoDrySettings, forAmsId amsId: Int) {
+        guard let orch = orchestrator else { return }
+        Task { await orch.setSettings(settings, forAmsId: amsId) }
     }
 
     func setDryRun(_ dryRun: Bool) {
@@ -141,7 +198,20 @@ final class AppModel: ObservableObject {
     /// still above threshold. User intent: "stop it and stop managing it."
     func stopDryingNow(amsId: Int) {
         guard let transport = transport else { return }
-        updateSettings(amsId: amsId) { $0.enabled = false }
+        var updated = config
+        var disabled = updated.settings(forAmsId: amsId)
+        disabled.enabled = false
+        updated.setSettings(disabled, forAmsId: amsId)
+        let saved = commit(updated)
+        // One orchestrator update. On a failed save the persisted toggle stays
+        // on, but this session must not issue START on the next tick and undo
+        // the STOP below.
+        let live = saved ? disabled : sessionHold(amsId: amsId)
+        push(live, forAmsId: amsId)
+        if !saved {
+            let why = settingsError ?? "Heater settings were not saved."
+            settingsError = why + " Auto-dry is still on and will resume next launch. The heater was stopped for this session."
+        }
         do {
             let json = try transport.stopDrying(amsId: amsId)
             publishLog.append("[\(timestamp())] manual stop ams=\(amsId) → \(json)")
@@ -149,6 +219,14 @@ final class AppModel: ObservableObject {
         } catch {
             publishLog.append("[\(timestamp())] manual stop FAILED ams=\(amsId): \(error)")
         }
+    }
+
+    /// Persisted settings for this AMS with auto-dry forced off. Used so a
+    /// manual stop is not immediately reversed when the disable did not persist.
+    private func sessionHold(amsId: Int) -> AutoDrySettings {
+        var held = config.settings(forAmsId: amsId)
+        held.enabled = false
+        return held
     }
 
     /// Immediately publish a START for the given AMS, bypassing anti-cycling.
