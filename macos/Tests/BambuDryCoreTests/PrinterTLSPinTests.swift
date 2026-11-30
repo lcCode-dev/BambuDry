@@ -14,6 +14,13 @@ final class PrinterTLSPinTests: XCTestCase {
         return try Data(contentsOf: url)
     }
 
+    func testCLIPinServiceIsSeparateFromTheApp() {
+        XCTAssertNotEqual(KeychainPrinterCertificatePinStore.appService,
+                          KeychainPrinterCertificatePinStore.cliService)
+        XCTAssertEqual(KeychainPrinterCertificatePinStore.service,
+                       KeychainPrinterCertificatePinStore.appService)
+    }
+
     func testV1CertificateSPKIMatchesOpenSSL() throws {
         let der = try fixture("printer-v1")
         XCTAssertEqual(PrinterTLSPin.spkiSHA256Hex(certificateDER: der), v1SPKI)

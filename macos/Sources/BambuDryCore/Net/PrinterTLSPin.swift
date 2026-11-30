@@ -32,15 +32,28 @@ public enum PrinterCertificatePinStoreError: Error, CustomStringConvertible {
 ///
 /// Same accessibility as the LAN access code. The item is created by this
 /// app, so other processes cannot replace it without a keychain prompt.
+///
+/// The menu-bar app and the CLI use different services. The app treats any
+/// pin it can read as user-confirmed, so a CLI trust-on-first-use write must
+/// not land in `appService`.
 public struct KeychainPrinterCertificatePinStore: PrinterCertificatePinStore, Sendable {
-    public static let service = "dev.lcCode.BambuDry.printer-cert"
+    public static let appService = "dev.lcCode.BambuDry.printer-cert"
+    public static let cliService = "dev.lcCode.BambuDry.printer-cert.cli"
+    /// App pin. Prefer `appService` at call sites that need to name it.
+    public static let service = appService
 
-    public init() {}
+    private let serviceName: String
+    private let label: String
+
+    public init(service: String = appService, label: String = "BambuDry printer certificate") {
+        self.serviceName = service
+        self.label = label
+    }
 
     public func fingerprint(forSerial serial: String) throws -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
+            kSecAttrService as String: serviceName,
             kSecAttrAccount as String: serial,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
@@ -63,7 +76,7 @@ public struct KeychainPrinterCertificatePinStore: PrinterCertificatePinStore, Se
         }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
+            kSecAttrService as String: serviceName,
             kSecAttrAccount as String: serial,
         ]
         let data = Data(normalized.utf8)
@@ -76,7 +89,7 @@ public struct KeychainPrinterCertificatePinStore: PrinterCertificatePinStore, Se
         var add = query
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        add[kSecAttrLabel as String] = "BambuDry printer certificate"
+        add[kSecAttrLabel as String] = label
         let addStatus = SecItemAdd(add as CFDictionary, nil)
         guard addStatus == errSecSuccess else {
             throw PrinterCertificatePinStoreError.keychainStatus(addStatus)
@@ -85,8 +98,8 @@ public struct KeychainPrinterCertificatePinStore: PrinterCertificatePinStore, Se
 }
 
 public enum PrinterCertificatePinMode: Sendable {
-    /// Remember the first key seen. The CLI uses this; its access code is
-    /// already on the command line, so the Keychain boundary is not in play.
+    /// Remember the first key seen. The store must not be the one the app
+    /// reads: the app treats every saved pin as user-confirmed.
     case trustOnFirstUse
     /// Accept only a pin the user has already confirmed. The app uses this so
     /// launch-time auto-connect cannot send the Keychain access code to a

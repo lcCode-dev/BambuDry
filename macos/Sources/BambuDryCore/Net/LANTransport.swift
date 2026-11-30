@@ -102,8 +102,8 @@ public final class LANTransport: @unchecked Sendable {
         }
     }
 
-    /// `pinMode` defaults to requiring a user-confirmed pin. Pass
-    /// `.trustOnFirstUse` only for callers that do not hold a Keychain secret.
+    /// `pinMode` defaults to requiring a user-confirmed pin. `.trustOnFirstUse`
+    /// writes the first key into `pinStore`, which must not be the app store.
     public init(config: Config,
                 pinStore: any PrinterCertificatePinStore = KeychainPrinterCertificatePinStore(),
                 pinMode: PrinterCertificatePinMode = .requireConfirmedPin) {

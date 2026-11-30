@@ -78,16 +78,23 @@ Usage:
                [--during-print]        (default: off)
                [--minutes <N>]         (default: run until Ctrl-C)
                [--trust-certificate <sha256>]
-                                   Replace the saved printer certificate pin.
+                                   Replace the CLI's printer certificate pin.
                                    64 hex digits; colons are optional.
                                    Required after the printer certificate changes.
+                                   Does not approve the key for the menu-bar app.
 """
 
 let args = Args.parse(CommandLine.arguments)
 
+// Separate from the app pin. Trust-on-first-use here must not become the
+// confirmation the menu bar skips its prompt for.
+let certificatePins = KeychainPrinterCertificatePinStore(
+    service: KeychainPrinterCertificatePinStore.cliService,
+    label: "BambuDry CLI printer certificate")
+
 if let fingerprint = args.trustFingerprint {
     do {
-        try KeychainPrinterCertificatePinStore().saveFingerprint(fingerprint, forSerial: args.serial!)
+        try certificatePins.saveFingerprint(fingerprint, forSerial: args.serial!)
     } catch {
         FileHandle.standardError.write(Data("[bambudry] \(error)\n".utf8))
         exit(2)
@@ -98,7 +105,7 @@ let transport = LANTransport(config: .init(
     host: args.ip!,
     serial: args.serial!,
     accessCode: args.code!
-), pinMode: .trustOnFirstUse)
+), pinStore: certificatePins, pinMode: .trustOnFirstUse)
 transport.debugLog = { msg in print(msg) }
 
 let settings = AutoDrySettings(enabled: args.enabled,
