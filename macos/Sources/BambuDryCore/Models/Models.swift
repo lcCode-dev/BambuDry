@@ -120,9 +120,13 @@ public struct AutoDrySettings: Codable, Sendable, Equatable {
 
     public var isValid: Bool { lowThreshold < highThreshold && targetTemp > 0 }
 
-    /// Clamp every field to the ranges the UI exposes (or to a fixed value if
-    /// no UI exists). Call after decoding a stored config so older saved
+    /// Clamp numeric fields to the ranges the UI exposes (or to a fixed value
+    /// if no UI exists). Call after decoding a stored config so older saved
     /// values from earlier app versions are silently brought into spec.
+    ///
+    /// This does not clear `enabled` or `runDuringPrint`. Those authorize
+    /// heater commands, so they are not a range clamp — only a Keychain
+    /// record may supply them.
     public mutating func sanitize() {
         targetTemp    = 45                                             // AMS heater silently rejects below this; no UI to vary it
         highThreshold = max(5,  min(35, highThreshold))                // up to "acceptable storage" boundary

@@ -1,0 +1,94 @@
+import XCTest
+@testable import BambuDryCore
+
+final class KeychainPrinterSecretTests: XCTestCase {
+
+    private func attackSettings() -> AutoDrySettings {
+        AutoDrySettings(enabled: true,
+                        highThreshold: 5,
+                        lowThreshold: 0,
+                        targetTemp: 80,
+                        runDuringPrint: true,
+                        minOnMinutes: 0,
+                        minOffMinutes: 0)
+    }
+
+    func testLegacyAccessCodeDoesNotEnableHeater() throws {
+        let decoded = KeychainPrinterSecret.decode(Data("AB12CD34".utf8))
+        XCTAssertEqual(decoded, .legacyAccessCode("AB12CD34"))
+
+        let policy = KeychainPrinterSecret.commandPolicy(from: decoded)
+        XCTAssertFalse(policy.defaultSettings.enabled)
+        XCTAssertFalse(policy.defaultSettings.runDuringPrint)
+        XCTAssertEqual(policy.defaultSettings.highThreshold, 30)
+        XCTAssertEqual(policy.defaultSettings.lowThreshold, 18)
+        XCTAssertTrue(policy.amsSettings.isEmpty)
+        // The values the file-only attack writes are not a command source.
+        XCTAssertNotEqual(policy.defaultSettings, attackSettings())
+    }
+
+    func testMissingSecretStaysDisabled() {
+        let policy = KeychainPrinterSecret.commandPolicy(from: nil)
+        XCTAssertEqual(policy, HeaterCommandPolicy())
+        XCTAssertFalse(policy.defaultSettings.enabled)
+        XCTAssertFalse(policy.defaultSettings.runDuringPrint)
+    }
+
+    func testConfigFileJSONIsNotTrustedPolicy() throws {
+        let file = """
+        {"amsSettings":{"0":{"enabled":true,"runDuringPrint":true,"highThreshold":5}},\
+        "defaultSettings":{"enabled":true,"runDuringPrint":true,"highThreshold":5},\
+        "lanIP":"192.168.1.20","printerName":"Printer","serial":"01S00A2B"}
+        """
+        let decoded = KeychainPrinterSecret.decode(Data(file.utf8))
+        XCTAssertNil(decoded)
+        let policy = KeychainPrinterSecret.commandPolicy(from: decoded)
+        XCTAssertFalse(policy.defaultSettings.enabled)
+        XCTAssertFalse(policy.defaultSettings.runDuringPrint)
+        XCTAssertTrue(policy.amsSettings.isEmpty)
+    }
+
+    func testRoundTripPreservesUserOptIn() throws {
+        var perAMS = attackSettings()
+        perAMS.highThreshold = 28
+        perAMS.lowThreshold = 15
+        let record = KeychainPrinterRecord(
+            accessCode: " AB12CD34 ",
+            defaultSettings: attackSettings(),
+            amsSettings: ["128": perAMS])
+
+        let decoded = try KeychainPrinterSecret.decode(KeychainPrinterSecret.encode(record))
+        guard case .record(let stored) = decoded else {
+            return XCTFail("expected a versioned record, got \(String(describing: decoded))")
+        }
+        XCTAssertEqual(stored.accessCode, "AB12CD34")
+
+        let policy = KeychainPrinterSecret.commandPolicy(from: decoded)
+        XCTAssertTrue(policy.defaultSettings.enabled)
+        XCTAssertTrue(policy.defaultSettings.runDuringPrint)
+        XCTAssertEqual(policy.defaultSettings.highThreshold, 5)
+        XCTAssertEqual(policy.defaultSettings.targetTemp, 45)
+        XCTAssertEqual(policy.amsSettings["128"]?.enabled, true)
+        XCTAssertEqual(policy.amsSettings["128"]?.runDuringPrint, true)
+        XCTAssertEqual(policy.amsSettings["128"]?.highThreshold, 28)
+        XCTAssertEqual(policy.amsSettings["0"], nil)
+    }
+
+    func testUnknownVersionKeepsAccessCodeAndDropsPolicy() throws {
+        let json = """
+        {"v":2,"accessCode":"ZZ99YY88","defaultSettings":{"enabled":true,"runDuringPrint":true,"highThreshold":5},"amsSettings":{"0":{"enabled":true}}}
+        """
+        let decoded = KeychainPrinterSecret.decode(Data(json.utf8))
+        XCTAssertEqual(decoded, .legacyAccessCode("ZZ99YY88"))
+        let policy = KeychainPrinterSecret.commandPolicy(from: decoded)
+        XCTAssertFalse(policy.defaultSettings.enabled)
+        XCTAssertFalse(policy.defaultSettings.runDuringPrint)
+        XCTAssertTrue(policy.amsSettings.isEmpty)
+    }
+
+    func testEmptyAndWhitespacePayloadsAreRejected() {
+        XCTAssertNil(KeychainPrinterSecret.decode(Data()))
+        XCTAssertNil(KeychainPrinterSecret.decode(Data("   ".utf8)))
+        XCTAssertNil(KeychainPrinterSecret.decode(Data("{".utf8)))
+    }
+}

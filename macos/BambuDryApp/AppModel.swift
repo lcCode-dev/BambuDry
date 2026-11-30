@@ -25,15 +25,16 @@ final class AppModel: ObservableObject {
 
     init() {
         var loaded = Storage.loadConfig() ?? .empty
-        // Bring any out-of-range values from older app versions into the
-        // current UI ranges so labels and slider positions always agree.
+        // `loadConfig` already replaced heater policy from the Keychain.
+        // Clamp again so a hand-edited record still matches the slider ranges.
         loaded.defaultSettings.sanitize()
         for (key, var s) in loaded.amsSettings {
             s.sanitize()
             loaded.amsSettings[key] = s
         }
         self.config = loaded
-        // Re-save once if sanitize changed anything (cheap; idempotent).
+        // Persist the resolved config. For a legacy access-code item this
+        // upgrades the Keychain record in place, with heater policy still off.
         try? Storage.saveConfig(loaded)
 
         if !config.serial.isEmpty,
@@ -57,8 +58,20 @@ final class AppModel: ObservableObject {
 
     /// Persist config + access code, then (re)connect.
     func saveAndConnect(_ updated: AppConfig, accessCode: String) {
+        var updated = updated
+        updated.defaultSettings.sanitize()
+        for (key, var settings) in updated.amsSettings {
+            settings.sanitize()
+            updated.amsSettings[key] = settings
+        }
         do {
-            try Storage.saveAccessCode(accessCode, forSerial: updated.serial)
+            // The access code and the heater flags are one Keychain item.
+            // Writing them together is what makes a later file rewrite unable
+            // to enable drying without also knowing the access code.
+            try Storage.saveRecord(KeychainPrinterRecord(
+                accessCode: accessCode,
+                defaultSettings: updated.defaultSettings,
+                amsSettings: updated.amsSettings), forSerial: updated.serial)
             try Storage.saveConfig(updated)
             self.config = updated
             stop()
