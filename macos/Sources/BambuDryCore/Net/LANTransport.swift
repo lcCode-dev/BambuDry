@@ -73,12 +73,14 @@ public final class LANTransport: @unchecked Sendable {
 
     private let mqtt: CocoaMQTT
     private let queue = DispatchQueue(label: "BambuDry.LANTransport", qos: .utility)
+    private static let queueTokenKey = DispatchSpecificKey<UInt8>()
     private let bridge: MQTTBridge
     private let pinStore: any PrinterCertificatePinStore
     private let pinMode: PrinterCertificatePinMode
     private let stateLock = NSLock()
-    /// Set on the socket thread when the handshake is refused. Consumed when
-    /// the connect attempt fails so the caller sees why the access code was withheld.
+    /// Set on the socket thread when the handshake is refused. The initial
+    /// connect consumes it. A refusal during auto-reconnect is left here and
+    /// thrown once the report stream ends.
     private var trustFailure: TransportError?
 
     private var connectContinuation: CheckedContinuation<Void, Error>?
@@ -128,6 +130,7 @@ public final class LANTransport: @unchecked Sendable {
         mqtt.allowUntrustCACertificate = true
         mqtt.delegate = bridge
         bridge.owner = self
+        queue.setSpecific(key: Self.queueTokenKey, value: 1)
     }
 
     deinit {
@@ -175,7 +178,9 @@ public final class LANTransport: @unchecked Sendable {
     /// AsyncStream of decoded report envelopes. Call exactly once per transport.
     public func reportStream() -> AsyncStream<ReportEnvelope> {
         AsyncStream { continuation in
-            self.queue.async {
+            // Install before returning so a trust refusal that arrives as soon
+            // as the caller starts reading can finish this continuation.
+            self.syncOnQueue {
                 self.reportContinuation = continuation
             }
             continuation.onTermination = { [weak self] _ in
@@ -205,7 +210,7 @@ public final class LANTransport: @unchecked Sendable {
         }
     }
 
-    fileprivate func handleDisconnect(error: Error?) {
+    func handleDisconnect(error: Error?) {
         queue.async {
             let msg = error?.localizedDescription ?? "no-error"
             self.log("DISCONNECT \(msg)")
@@ -217,7 +222,17 @@ public final class LANTransport: @unchecked Sendable {
                 self.connectContinuation = nil
                 cont.resume(throwing: self.takeTrustFailure()
                     ?? TransportError.socketDisconnected(msg))
+                return
             }
+            // Auto-reconnect refused the peer after CONNACK had already
+            // cleared the connect continuation. End the report stream so
+            // Orchestrator.run() can throw the trust error. Leave the failure
+            // stored for that throw. An ordinary drop keeps the stream open
+            // so CocoaMQTT can reconnect.
+            guard self.hasTrustFailure() else { return }
+            let continuation = self.reportContinuation
+            self.reportContinuation = nil
+            continuation?.finish()
         }
     }
 
@@ -275,7 +290,7 @@ public final class LANTransport: @unchecked Sendable {
     // MARK: - TLS pin
 
     /// Called from CocoaMQTT's trust callback, before CONNECT is written.
-    fileprivate func acceptPeerTrust(_ trust: SecTrust) -> Bool {
+    func acceptPeerTrust(_ trust: SecTrust) -> Bool {
         let decision = PrinterTLSPin.evaluate(
             certificateDER: PrinterTLSPin.leafCertificateDER(in: trust),
             serial: config.serial,
@@ -321,6 +336,34 @@ public final class LANTransport: @unchecked Sendable {
         let failure = trustFailure
         trustFailure = nil
         return failure
+    }
+
+    private func hasTrustFailure() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return trustFailure != nil
+    }
+
+    /// Throws a trust refusal that happened after the initial connect returned.
+    func rethrowTrustFailure() throws {
+        if let failure = takeTrustFailure() {
+            throw failure
+        }
+    }
+
+    /// Runs after work already queued on the transport queue.
+    func waitForTransportQueue() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { cont.resume() }
+        }
+    }
+
+    private func syncOnQueue(_ work: () -> Void) {
+        if DispatchQueue.getSpecific(key: Self.queueTokenKey) != nil {
+            work()
+        } else {
+            queue.sync(execute: work)
+        }
     }
 }
 

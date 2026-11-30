@@ -1,4 +1,5 @@
 import CryptoKit
+import Security
 import XCTest
 @testable import BambuDryCore
 
@@ -154,6 +155,43 @@ final class PrinterTLSPinTests: XCTestCase {
         XCTAssertTrue(store.pins.isEmpty)
     }
 
+    func testReconnectTrustFailureEndsTheReportStream() async throws {
+        let store = MemoryPinStore()
+        store.pins["serial-a"] = v1SPKI
+        let transport = LANTransport(
+            config: .init(host: "192.0.2.10",
+                          serial: "serial-a",
+                          accessCode: "12345678",
+                          clientID: "pin-test"),
+            pinStore: store,
+            pinMode: .requireConfirmedPin)
+        let stream = transport.reportStream()
+
+        // A plain drop must leave the stream open so auto-reconnect can resume it.
+        transport.handleDisconnect(error: nil)
+        await transport.waitForTransportQueue()
+
+        XCTAssertFalse(transport.acceptPeerTrust(try trust(for: try fixture("printer-v3"))))
+        transport.handleDisconnect(error: nil)
+        await transport.waitForTransportQueue()
+
+        var delivered = 0
+        for await _ in stream {
+            delivered += 1
+        }
+        XCTAssertEqual(delivered, 0)
+        do {
+            try transport.rethrowTrustFailure()
+            XCTFail("expected the mismatched certificate to surface")
+        } catch let error as LANTransport.TransportError {
+            guard case .untrustedCertificate(let presented, false) = error else {
+                return XCTFail("unexpected \(error)")
+            }
+            XCTAssertEqual(presented, v3SPKI)
+            XCTAssertEqual(store.pins["serial-a"], v1SPKI)
+        }
+    }
+
     func testCorruptStoredPinIsAMismatch() throws {
         let store = MemoryPinStore()
         store.pins["serial-a"] = "not-a-fingerprint"
@@ -162,6 +200,20 @@ final class PrinterTLSPinTests: XCTestCase {
                                               store: store,
                                               mode: .requireConfirmedPin)
         XCTAssertEqual(decision, .rejectMismatch(presented: v1SPKI, expected: "not-a-fingerprint"))
+    }
+
+    private func trust(for certificateDER: Data) throws -> SecTrust {
+        let certificate = try XCTUnwrap(SecCertificateCreateWithData(nil, certificateDER as CFData))
+        var trust: SecTrust?
+        let status = SecTrustCreateWithCertificates([certificate] as CFArray,
+                                                    SecPolicyCreateBasicX509(),
+                                                    &trust)
+        XCTAssertEqual(status, errSecSuccess)
+        let created = try XCTUnwrap(trust)
+        // Evaluation fails for this fixture (it is self-signed). It still
+        // leaves the leaf on the chain, which is what the handshake callback sees.
+        _ = SecTrustEvaluateWithError(created, nil)
+        return created
     }
 
     private func sha256Hex(_ data: Data) -> String {
