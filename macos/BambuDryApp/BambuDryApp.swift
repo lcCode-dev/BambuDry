@@ -10,7 +10,13 @@ struct BambuDryApp: App {
                 .environmentObject(model)
                 .frame(minWidth: 360)
                 .onAppear {
-                    if model.isConfigured, model.status != .connected, model.status != .connecting {
+                    // A pending certificate prompt is a deliberate stop. Starting
+                    // again here would handshake with the untrusted peer while
+                    // the user is still reading the prompt.
+                    if model.isConfigured,
+                       model.pendingCertificateTrust == nil,
+                       model.status != .connected,
+                       model.status != .connecting {
                         model.start()
                     }
                 }

@@ -74,6 +74,10 @@ icon to set up the printer on first run.
 - Config: `~/Library/Application Support/BambuDry/config.json`
 - Access code: macOS Keychain (service `dev.lcCode.BambuDry`,
   account = printer serial)
+- Printer TLS pin: macOS Keychain (service `dev.lcCode.BambuDry.printer-cert`,
+  account = printer serial). The app saves it only after you trust the
+  certificate the printer presents. A later connection with a different key
+  is refused, and the access code stays in the Keychain.
 
 ## Releasing a signed `.app`
 
