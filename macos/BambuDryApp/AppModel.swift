@@ -18,6 +18,9 @@ final class AppModel: ObservableObject {
     @Published var lastDecisions: [Int: AutoDryController.Decision] = [:]
     @Published var publishLog: [String] = []             // last few sent commands
     @Published var dryRun: Bool = false                   // exposed in Settings; default LIVE
+    /// Set when a heater-policy edit could not be written to the Keychain.
+    /// The in-memory toggle stays on the last persisted value.
+    @Published var settingsError: String?
 
     private var transport: LANTransport?
     private var orchestrator: Orchestrator?
@@ -74,6 +77,7 @@ final class AppModel: ObservableObject {
                 amsSettings: updated.amsSettings), forSerial: updated.serial)
             try Storage.saveConfig(updated)
             self.config = updated
+            self.settingsError = nil
             stop()
             start()
         } catch {
@@ -81,17 +85,17 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Persist settings only (no reconnect).
-    func saveConfig() {
-        try? Storage.saveConfig(config)
-    }
-
     /// Replace settings for one AMS unit and persist.
+    ///
+    /// The Keychain write happens before the UI or the live controller sees
+    /// the change. A failed write leaves the previous policy in place and
+    /// surfaces `settingsError`, so a disable cannot look saved when it was not.
     func updateSettings(amsId: Int, _ block: (inout AutoDrySettings) -> Void) {
-        var s = config.settings(forAmsId: amsId)
+        var updated = config
+        var s = updated.settings(forAmsId: amsId)
         block(&s)
-        config.setSettings(s, forAmsId: amsId)
-        saveConfig()
+        updated.setSettings(s, forAmsId: amsId)
+        guard commit(updated) else { return }
         // Push the change to the live orchestrator so the controller sees it
         // on the next tick — without rebuilding the whole pipeline.
         if let orch = orchestrator {
@@ -101,13 +105,27 @@ final class AppModel: ObservableObject {
 
     /// Replace default settings (applied to AMS units without per-id overrides).
     func updateDefaultSettings(_ block: (inout AutoDrySettings) -> Void) {
-        var s = config.defaultSettings
-        block(&s)
-        config.defaultSettings = s
-        saveConfig()
+        var updated = config
+        block(&updated.defaultSettings)
+        guard commit(updated) else { return }
+        let settings = updated.defaultSettings
         if let orch = orchestrator {
-            Task { await orch.setDefaultSettings(s) }
+            Task { await orch.setDefaultSettings(settings) }
         }
+    }
+
+    /// Persist heater policy, then publish it. Returns false without mutating
+    /// `config` when the Keychain update fails.
+    private func commit(_ updated: AppConfig) -> Bool {
+        do {
+            try Storage.saveConfig(updated)
+        } catch {
+            settingsError = error.localizedDescription
+            return false
+        }
+        settingsError = nil
+        config = updated
+        return true
     }
 
     func setDryRun(_ dryRun: Bool) {

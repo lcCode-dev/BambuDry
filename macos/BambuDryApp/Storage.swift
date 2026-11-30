@@ -99,9 +99,12 @@ enum Storage {
         }
     }
 
-    static func loadSecret(forSerial serial: String) -> KeychainPrinterSecret? {
+    /// Read the item, distinguishing "no item yet" from "Keychain unavailable".
+    /// A locked Keychain must not look like a missing item: the caller would
+    /// otherwise skip the update and report the heater change as saved.
+    private static func readSecret(forSerial serial: String) throws -> PrinterSecretLookup {
         let account = serial.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !account.isEmpty else { return nil }
+        guard !account.isEmpty else { return .missing }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -110,9 +113,27 @@ enum Storage {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return KeychainPrinterSecret.decode(data)
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let decoded: KeychainPrinterSecret?
+        if status == errSecSuccess, let data = result as? Data {
+            decoded = KeychainPrinterSecret.decode(data)
+        } else {
+            decoded = nil
+        }
+        return try KeychainPrinterSecret.interpretKeychainRead(
+            status: status,
+            itemNotFound: errSecItemNotFound,
+            success: errSecSuccess,
+            decoded: decoded).get()
+    }
+
+    static func loadSecret(forSerial serial: String) -> KeychainPrinterSecret? {
+        switch try? readSecret(forSerial: serial) {
+        case .found(let secret):
+            return secret
+        case .missing, nil:
+            return nil
+        }
     }
 
     static func loadAccessCode(forSerial serial: String) -> String? {
@@ -127,20 +148,20 @@ enum Storage {
     /// to the versioned record, using the policy already resolved for `config`
     /// (safe defaults on the first launch after this fix).
     private static func syncHeaterPolicy(with config: AppConfig) throws {
-        switch loadSecret(forSerial: config.serial) {
-        case .record(let existing):
+        switch try readSecret(forSerial: config.serial) {
+        case .found(.record(let existing)):
             guard existing.defaultSettings != config.defaultSettings
                     || existing.amsSettings != config.amsSettings else { return }
             try saveRecord(KeychainPrinterRecord(
                 accessCode: existing.accessCode,
                 defaultSettings: config.defaultSettings,
                 amsSettings: config.amsSettings), forSerial: config.serial)
-        case .legacyAccessCode(let code):
+        case .found(.legacyAccessCode(let code)):
             try saveRecord(KeychainPrinterRecord(
                 accessCode: code,
                 defaultSettings: config.defaultSettings,
                 amsSettings: config.amsSettings), forSerial: config.serial)
-        case nil:
+        case .missing:
             return
         }
     }

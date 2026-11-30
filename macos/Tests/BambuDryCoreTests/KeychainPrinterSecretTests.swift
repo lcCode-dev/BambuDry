@@ -86,6 +86,38 @@ final class KeychainPrinterSecretTests: XCTestCase {
         XCTAssertTrue(policy.amsSettings.isEmpty)
     }
 
+    func testLockedKeychainIsNotAMissingItem() {
+        // errSecSuccess = 0, errSecItemNotFound = -25300,
+        // errSecInteractionNotAllowed = -25308 (locked Keychain, no UI).
+        let locked = KeychainPrinterSecret.interpretKeychainRead(
+            status: -25308,
+            itemNotFound: -25300,
+            success: 0,
+            decoded: nil)
+        XCTAssertEqual(locked, .failure(.unavailable(status: -25308)))
+
+        let missing = KeychainPrinterSecret.interpretKeychainRead(
+            status: -25300,
+            itemNotFound: -25300,
+            success: 0,
+            decoded: nil)
+        XCTAssertEqual(missing, .success(.missing))
+
+        let garbage = KeychainPrinterSecret.interpretKeychainRead(
+            status: 0,
+            itemNotFound: -25300,
+            success: 0,
+            decoded: nil)
+        XCTAssertEqual(garbage, .failure(.undecodable))
+
+        let found = KeychainPrinterSecret.interpretKeychainRead(
+            status: 0,
+            itemNotFound: -25300,
+            success: 0,
+            decoded: .legacyAccessCode("AB12CD34"))
+        XCTAssertEqual(found, .success(.found(.legacyAccessCode("AB12CD34"))))
+    }
+
     func testEmptyAndWhitespacePayloadsAreRejected() {
         XCTAssertNil(KeychainPrinterSecret.decode(Data()))
         XCTAssertNil(KeychainPrinterSecret.decode(Data("   ".utf8)))

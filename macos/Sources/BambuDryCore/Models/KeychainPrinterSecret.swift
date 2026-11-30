@@ -37,6 +37,29 @@ public struct HeaterCommandPolicy: Equatable, Sendable {
 /// authoritative. `.legacyAccessCode` is the pre-fix item that stored only the
 /// access code; it must not be paired with heater flags from disk, because
 /// that disk file is exactly what another same-user process can rewrite.
+/// Result of reading the printer secret. A missing item is not a failure:
+/// there is nothing to update until the user stores an access code. A failed
+/// read is a failure, because treating it as missing would report a heater
+/// change as saved when the Keychain still holds the previous policy.
+public enum PrinterSecretLookup: Equatable, Sendable {
+    case missing
+    case found(KeychainPrinterSecret)
+}
+
+public enum PrinterSecretLookupFailure: Error, Equatable, LocalizedError {
+    case unavailable(status: Int32)
+    case undecodable
+
+    public var errorDescription: String? {
+        switch self {
+        case .unavailable(let status):
+            return "Keychain couldn’t be read (error \(status)). Heater settings were not saved."
+        case .undecodable:
+            return "The saved printer secret couldn’t be read. Heater settings were not saved."
+        }
+    }
+}
+
 public enum KeychainPrinterSecret: Equatable, Sendable {
     public static let currentVersion = 1
 
@@ -90,6 +113,24 @@ public enum KeychainPrinterSecret: Equatable, Sendable {
     /// Disk settings are intentionally not an argument. A missing secret, a
     /// legacy access-code item, or an unrecognized payload all yield auto-dry
     /// off. Only a versioned record written by this app can enable drying.
+    /// Classify a Keychain read. `itemNotFound` and `success` are the Security
+    /// status codes; this package does not import Security.
+    public static func interpretKeychainRead(
+        status: Int32,
+        itemNotFound: Int32,
+        success: Int32,
+        decoded: KeychainPrinterSecret?
+    ) -> Result<PrinterSecretLookup, PrinterSecretLookupFailure> {
+        if status == itemNotFound {
+            return .success(.missing)
+        }
+        if status == success {
+            guard let decoded else { return .failure(.undecodable) }
+            return .success(.found(decoded))
+        }
+        return .failure(.unavailable(status: status))
+    }
+
     public static func commandPolicy(from secret: KeychainPrinterSecret?) -> HeaterCommandPolicy {
         switch secret {
         case .record(var record):

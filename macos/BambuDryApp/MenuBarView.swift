@@ -104,6 +104,20 @@ struct MenuBarView: View {
     }
 
     private var footer: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let error = model.settingsError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            controls
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+    }
+
+    private var controls: some View {
         HStack {
             if model.dryRun {
                 Label("DRY-RUN", systemImage: "eye")
@@ -127,8 +141,6 @@ struct MenuBarView: View {
                 .buttonStyle(.borderless)
                 .font(.caption)
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 4)
     }
 
     private func bindingForAms(_ id: Int) -> Binding<AutoDrySettings> {
