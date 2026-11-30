@@ -141,6 +141,30 @@ final class KeychainPrinterSecretTests: XCTestCase {
         XCTAssertFalse(missing.policy.defaultSettings.enabled)
     }
 
+    func testSessionHoldStaysOffWhenOrchestratorIsRebuilt() {
+        var defaults = AutoDrySettings()
+        defaults.enabled = true
+        defaults.runDuringPrint = true
+        defaults.highThreshold = 30
+        var persisted = defaults
+        persisted.highThreshold = 28
+        let rebuilt = AutoDrySettings.withSessionHolds(
+            persistedByAmsId: [128: persisted],
+            defaultSettings: defaults,
+            heldOffAmsIds: [0, 128])
+        XCTAssertEqual(rebuilt[0]?.enabled, false)
+        XCTAssertEqual(rebuilt[0]?.runDuringPrint, true)
+        XCTAssertEqual(rebuilt[0]?.highThreshold, 30)
+        XCTAssertEqual(rebuilt[128]?.enabled, false)
+        XCTAssertEqual(rebuilt[128]?.highThreshold, 28)
+        let untouched = AutoDrySettings.withSessionHolds(
+            persistedByAmsId: [128: persisted],
+            defaultSettings: defaults,
+            heldOffAmsIds: [])
+        XCTAssertEqual(untouched[128]?.enabled, true)
+        XCTAssertNil(untouched[0])
+    }
+
     func testEmptyAndWhitespacePayloadsAreRejected() {
         XCTAssertNil(KeychainPrinterSecret.decode(Data()))
         XCTAssertNil(KeychainPrinterSecret.decode(Data("   ".utf8)))

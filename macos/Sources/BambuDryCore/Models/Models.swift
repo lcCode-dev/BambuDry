@@ -134,6 +134,23 @@ public struct AutoDrySettings: Codable, Sendable, Equatable {
         minOnMinutes  = max(0,  min(60, minOnMinutes))
         minOffMinutes = max(0,  min(60, minOffMinutes))
     }
+
+    /// Settings map for a new orchestrator. `heldOffAmsIds` are AMS units whose
+    /// auto-dry disable did not persist; they stay off across reconnects that
+    /// rebuild the orchestrator from saved settings in the same process.
+    public static func withSessionHolds(
+        persistedByAmsId: [Int: AutoDrySettings],
+        defaultSettings: AutoDrySettings,
+        heldOffAmsIds: Set<Int>
+    ) -> [Int: AutoDrySettings] {
+        var byId = persistedByAmsId
+        for id in heldOffAmsIds {
+            var settings = byId[id] ?? defaultSettings
+            settings.enabled = false
+            byId[id] = settings
+        }
+        return byId
+    }
 }
 
 public struct AMSSnapshot: Sendable, Equatable {

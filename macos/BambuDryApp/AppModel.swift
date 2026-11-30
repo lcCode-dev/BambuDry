@@ -24,6 +24,9 @@ final class AppModel: ObservableObject {
     /// False when launch could not read the Keychain. The in-memory policy is
     /// a disabled fallback and must not be written over the stored record.
     private var policyMayPersist = true
+    /// AMS units whose auto-dry disable failed to persist. Forced off on every
+    /// orchestrator this process builds, including MQTT reconnects.
+    private var sessionHeldOffAmsIds: Set<Int> = []
 
     private var transport: LANTransport?
     private var orchestrator: Orchestrator?
@@ -121,10 +124,11 @@ final class AppModel: ObservableObject {
         let before = config
         guard commit(updated) else {
             if config != before {
-                push(config.settings(forAmsId: amsId), forAmsId: amsId)
+                push(liveSettings(forAmsId: amsId), forAmsId: amsId)
             }
             return false
         }
+        sessionHeldOffAmsIds.remove(amsId)
         // Push the change to the live orchestrator so the controller sees it
         // on the next tick — without rebuilding the whole pipeline.
         push(s, forAmsId: amsId)
@@ -182,6 +186,21 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// Persisted per-AMS settings, with session holds applied. A reconnect
+    /// builds a new orchestrator from this map, so a Stop that did not persist
+    /// cannot come back on as soon as the broker drops.
+    private func orchestratorSettingsByAmsId() -> [Int: AutoDrySettings] {
+        let persisted = Dictionary(uniqueKeysWithValues:
+            config.amsSettings.compactMap { kv -> (Int, AutoDrySettings)? in
+                guard let id = Int(kv.key) else { return nil }
+                return (id, kv.value)
+            })
+        return AutoDrySettings.withSessionHolds(
+            persistedByAmsId: persisted,
+            defaultSettings: config.defaultSettings,
+            heldOffAmsIds: sessionHeldOffAmsIds)
+    }
+
     private func push(_ settings: AutoDrySettings, forAmsId amsId: Int) {
         guard let orch = orchestrator else { return }
         Task { await orch.setSettings(settings, forAmsId: amsId) }
@@ -205,11 +224,14 @@ final class AppModel: ObservableObject {
         disabled.enabled = false
         updated.setSettings(disabled, forAmsId: amsId)
         let saved = commit(updated)
-        // One orchestrator update. On a failed save the persisted toggle stays
-        // on, but this session must not issue START on the next tick and undo
-        // the STOP below.
-        let live = saved ? disabled : sessionHold(amsId: amsId)
-        push(live, forAmsId: amsId)
+        // The hold is recorded before any reconnect can rebuild the orchestrator
+        // from `config`, which still has auto-dry on when the save failed.
+        if saved {
+            sessionHeldOffAmsIds.remove(amsId)
+        } else {
+            sessionHeldOffAmsIds.insert(amsId)
+        }
+        push(liveSettings(forAmsId: amsId), forAmsId: amsId)
         if !saved {
             let why = settingsError ?? "Heater settings were not saved."
             settingsError = why + " Auto-dry is still on and will resume next launch. The heater was stopped for this session."
@@ -223,12 +245,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Persisted settings for this AMS with auto-dry forced off. Used so a
-    /// manual stop is not immediately reversed when the disable did not persist.
-    private func sessionHold(amsId: Int) -> AutoDrySettings {
-        var held = config.settings(forAmsId: amsId)
-        held.enabled = false
-        return held
+    /// Settings the live controller should use. A session hold forces auto-dry
+    /// off even when `config` still has it on because the Keychain write failed.
+    private func liveSettings(forAmsId id: Int) -> AutoDrySettings {
+        var settings = config.settings(forAmsId: id)
+        if sessionHeldOffAmsIds.contains(id) {
+            settings.enabled = false
+        }
+        return settings
     }
 
     /// Immediately publish a START for the given AMS, bypassing anti-cycling.
@@ -273,11 +297,7 @@ final class AppModel: ObservableObject {
                 serial: config.serial,
                 accessCode: code))
             let orch = Orchestrator(transport: transport, config: .init(
-                settingsByAmsId: Dictionary(uniqueKeysWithValues:
-                    config.amsSettings.compactMap { kv -> (Int, AutoDrySettings)? in
-                        guard let id = Int(kv.key) else { return nil }
-                        return (id, kv.value)
-                    }),
+                settingsByAmsId: orchestratorSettingsByAmsId(),
                 defaultSettings: config.defaultSettings,
                 dryRun: dryRun))
 
