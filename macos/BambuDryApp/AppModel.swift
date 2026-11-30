@@ -102,7 +102,8 @@ final class AppModel: ObservableObject {
             try Storage.saveConfig(updated)
             self.config = updated
             self.policyMayPersist = true
-            self.settingsError = nil
+            releasePersistedOffHolds()
+            refreshHoldWarning()
             stop()
             start()
         } catch {
@@ -131,9 +132,8 @@ final class AppModel: ObservableObject {
         // A failed Stop leaves `enabled` true in config. A later slider save
         // still carries that flag; only an actual persisted off releases the
         // hold. Otherwise this session would start drying again.
-        if !s.enabled {
-            sessionHeldOffAmsIds.remove(amsId)
-        }
+        releasePersistedOffHolds()
+        refreshHoldWarning()
         push(liveSettings(forAmsId: amsId), forAmsId: amsId)
         return true
     }
@@ -154,6 +154,8 @@ final class AppModel: ObservableObject {
         if let orch = orchestrator {
             Task { await orch.setDefaultSettings(settings) }
         }
+        releasePersistedOffHolds()
+        refreshHoldWarning()
         for id in sessionHeldOffAmsIds {
             push(liveSettings(forAmsId: id), forAmsId: id)
         }
@@ -187,9 +189,25 @@ final class AppModel: ObservableObject {
             settingsError = error.localizedDescription
             return false
         }
-        settingsError = nil
         config = updated
         return true
+    }
+
+    /// Drop holds whose auto-dry off state is now what the Keychain saved.
+    private func releasePersistedOffHolds() {
+        sessionHeldOffAmsIds = Set(sessionHeldOffAmsIds.filter { id in
+            config.settings(forAmsId: id).enabled
+        })
+    }
+
+    /// A successful save clears Keychain errors. It must not also hide that a
+    /// failed Stop is still holding the heater off for this session.
+    private func refreshHoldWarning() {
+        if sessionHeldOffAmsIds.isEmpty {
+            settingsError = nil
+        } else {
+            settingsError = "Auto-dry is stopped for this session and will resume next launch."
+        }
     }
 
     /// Persisted per-AMS settings, with session holds applied. A reconnect
@@ -234,14 +252,13 @@ final class AppModel: ObservableObject {
         // from `config`, which still has auto-dry on when the save failed.
         if saved {
             sessionHeldOffAmsIds.remove(amsId)
+            refreshHoldWarning()
         } else {
             sessionHeldOffAmsIds.insert(amsId)
+            let why = settingsError ?? "Heater settings were not saved."
+            settingsError = why + " Auto-dry is stopped for this session and will resume next launch."
         }
         push(liveSettings(forAmsId: amsId), forAmsId: amsId)
-        if !saved {
-            let why = settingsError ?? "Heater settings were not saved."
-            settingsError = why + " Auto-dry is still on and will resume next launch. The heater was stopped for this session."
-        }
         do {
             let json = try transport.stopDrying(amsId: amsId)
             publishLog.append("[\(timestamp())] manual stop ams=\(amsId) → \(json)")
