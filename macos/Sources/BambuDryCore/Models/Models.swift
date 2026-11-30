@@ -120,15 +120,36 @@ public struct AutoDrySettings: Codable, Sendable, Equatable {
 
     public var isValid: Bool { lowThreshold < highThreshold && targetTemp > 0 }
 
-    /// Clamp every field to the ranges the UI exposes (or to a fixed value if
-    /// no UI exists). Call after decoding a stored config so older saved
+    /// Clamp numeric fields to the ranges the UI exposes (or to a fixed value
+    /// if no UI exists). Call after decoding a stored config so older saved
     /// values from earlier app versions are silently brought into spec.
+    ///
+    /// This does not clear `enabled` or `runDuringPrint`. Those authorize
+    /// heater commands, so they are not a range clamp — only a Keychain
+    /// record may supply them.
     public mutating func sanitize() {
         targetTemp    = 45                                             // AMS heater silently rejects below this; no UI to vary it
         highThreshold = max(5,  min(35, highThreshold))                // up to "acceptable storage" boundary
         lowThreshold  = max(0,  min(min(25, highThreshold - 1), lowThreshold))
         minOnMinutes  = max(0,  min(60, minOnMinutes))
         minOffMinutes = max(0,  min(60, minOffMinutes))
+    }
+
+    /// Settings map for a new orchestrator. `heldOffAmsIds` are AMS units whose
+    /// auto-dry disable did not persist; they stay off across reconnects that
+    /// rebuild the orchestrator from saved settings in the same process.
+    public static func withSessionHolds(
+        persistedByAmsId: [Int: AutoDrySettings],
+        defaultSettings: AutoDrySettings,
+        heldOffAmsIds: Set<Int>
+    ) -> [Int: AutoDrySettings] {
+        var byId = persistedByAmsId
+        for id in heldOffAmsIds {
+            var settings = byId[id] ?? defaultSettings
+            settings.enabled = false
+            byId[id] = settings
+        }
+        return byId
     }
 }
 

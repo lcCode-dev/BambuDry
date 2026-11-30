@@ -71,9 +71,12 @@ icon to set up the printer on first run.
 
 ## Data
 
-- Config: `~/Library/Application Support/BambuDry/config.json`
-- Access code: macOS Keychain (service `dev.lcCode.BambuDry`,
-  account = printer serial)
+- Printer name, serial, and LAN IP: `~/Library/Application Support/BambuDry/config.json`.
+  Heater policy in that file is ignored. Another process of the same user can
+  rewrite it, and the app is not sandboxed.
+- Access code and heater policy (auto-dry on/off, thresholds, run-during-print,
+  anti-cycle times): macOS Keychain, service `dev.lcCode.BambuDry`, account =
+  printer serial. The app reads those flags only from this item, then connects.
 
 ## Releasing a signed `.app`
 

@@ -72,6 +72,12 @@ private struct DefaultsTab: View {
 
     var body: some View {
         Form {
+            if let error = model.settingsError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Section("Default per-AMS auto-dry settings") {
                 Toggle("Enabled by default", isOn: Binding(
                     get: { model.config.defaultSettings.enabled },
