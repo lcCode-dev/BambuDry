@@ -128,10 +128,13 @@ final class AppModel: ObservableObject {
             }
             return false
         }
-        sessionHeldOffAmsIds.remove(amsId)
-        // Push the change to the live orchestrator so the controller sees it
-        // on the next tick — without rebuilding the whole pipeline.
-        push(s, forAmsId: amsId)
+        // A failed Stop leaves `enabled` true in config. A later slider save
+        // still carries that flag; only an actual persisted off releases the
+        // hold. Otherwise this session would start drying again.
+        if !s.enabled {
+            sessionHeldOffAmsIds.remove(amsId)
+        }
+        push(liveSettings(forAmsId: amsId), forAmsId: amsId)
         return true
     }
 
@@ -150,6 +153,9 @@ final class AppModel: ObservableObject {
         let settings = updated.defaultSettings
         if let orch = orchestrator {
             Task { await orch.setDefaultSettings(settings) }
+        }
+        for id in sessionHeldOffAmsIds {
+            push(liveSettings(forAmsId: id), forAmsId: id)
         }
     }
 
