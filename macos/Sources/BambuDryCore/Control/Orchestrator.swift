@@ -102,6 +102,9 @@ public actor Orchestrator {
             await ingest(envelope)
             await maybeRefresh()
         }
+        // A trust refusal during auto-reconnect finishes the stream instead of
+        // failing the original connect(). Surface it so the app can prompt.
+        try transport.rethrowTrustFailure()
     }
 
     private func maybeRefresh() async {

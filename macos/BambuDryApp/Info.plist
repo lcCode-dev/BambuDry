@@ -25,11 +25,10 @@
 	<key>LSUIElement</key>
 	<true/>
 	<!--
-	  ATS is disabled because BambuDry talks to the printer's MQTTS endpoint
-	  (port 8883) using the printer's self-signed TLS certificate. Pinning is
-	  not feasible since the cert is generated per-device by the printer and
-	  varies by serial. Traffic stays on the user's LAN; no remote endpoints
-	  are contacted from this app.
+	  ATS applies to URLSession, not to the printer MQTT socket. That socket
+	  keeps TLS and accepts a peer only when its leaf SPKI matches the pin
+	  saved for the printer serial (see LANTransport). This exemption does
+	  not disable that check.
 	-->
 	<key>NSAppTransportSecurity</key>
 	<dict>

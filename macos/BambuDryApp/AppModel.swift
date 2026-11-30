@@ -19,6 +19,17 @@ final class AppModel: ObservableObject {
     @Published var publishLog: [String] = []             // last few sent commands
     @Published var dryRun: Bool = false                   // exposed in Settings; default LIVE
 
+    struct PendingCertificateTrust: Equatable {
+        var serial: String
+        var host: String
+        var presentedFingerprint: String
+        /// True when this Mac has never confirmed a certificate for the serial.
+        var firstUse: Bool
+    }
+
+    @Published var pendingCertificateTrust: PendingCertificateTrust?
+
+    private let certificatePins = KeychainPrinterCertificatePinStore()
     private var transport: LANTransport?
     private var orchestrator: Orchestrator?
     private var runTask: Task<Void, Never>?
@@ -57,6 +68,7 @@ final class AppModel: ObservableObject {
 
     /// Persist config + access code, then (re)connect.
     func saveAndConnect(_ updated: AppConfig, accessCode: String) {
+        pendingCertificateTrust = nil
         do {
             try Storage.saveAccessCode(accessCode, forSerial: updated.serial)
             try Storage.saveConfig(updated)
@@ -157,10 +169,14 @@ final class AppModel: ObservableObject {
         while !Task.isCancelled {
             guard let code = Storage.loadAccessCode(forSerial: config.serial) else { return }
 
+            let serial = config.serial
+            let host = config.lanIP
             let transport = LANTransport(config: .init(
-                host: config.lanIP,
-                serial: config.serial,
-                accessCode: code))
+                host: host,
+                serial: serial,
+                accessCode: code),
+                pinStore: certificatePins,
+                pinMode: .requireConfirmedPin)
             let orch = Orchestrator(transport: transport, config: .init(
                 settingsByAmsId: Dictionary(uniqueKeysWithValues:
                     config.amsSettings.compactMap { kv -> (Int, AutoDrySettings)? in
@@ -192,6 +208,23 @@ final class AppModel: ObservableObject {
                 eventTask.cancel()
                 if Task.isCancelled { return }
 
+                if let transportError = error as? LANTransport.TransportError,
+                   case .untrustedCertificate(let presented, let firstUse) = transportError,
+                   !presented.isEmpty {
+                    transport.disconnect()
+                    self.transport = nil
+                    self.orchestrator = nil
+                    self.pendingCertificateTrust = PendingCertificateTrust(
+                        serial: serial,
+                        host: host,
+                        presentedFingerprint: presented,
+                        firstUse: firstUse)
+                    self.status = .disconnected(reason: firstUse
+                        ? "Confirm the printer certificate"
+                        : "Printer certificate is not trusted")
+                    return
+                }
+
                 attempt += 1
                 let delay = backoffSeconds[min(attempt - 1, backoffSeconds.count - 1)]
                 await MainActor.run {
@@ -200,6 +233,26 @@ final class AppModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
             }
         }
+    }
+
+    /// Save the certificate the last handshake presented, then connect.
+    /// The access code is sent only on that next handshake, after the pin matches.
+    func trustPendingCertificate() {
+        guard let pending = pendingCertificateTrust else { return }
+        guard pending.serial == config.serial else {
+            pendingCertificateTrust = nil
+            status = .disconnected(reason: "Printer serial changed; reconnect to review the certificate")
+            return
+        }
+        do {
+            try certificatePins.saveFingerprint(pending.presentedFingerprint, forSerial: pending.serial)
+        } catch {
+            status = .disconnected(reason: "Could not save the trusted certificate")
+            return
+        }
+        pendingCertificateTrust = nil
+        stop()
+        start()
     }
 
     func stop() {
@@ -217,7 +270,10 @@ final class AppModel: ObservableObject {
             switch event.kind {
             case .observed(let snap):
                 self.snapshots[snap.amsId] = snap
-                if self.status != .connected { self.status = .connected }
+                if self.status != .connected {
+                    self.pendingCertificateTrust = nil
+                    self.status = .connected
+                }
             case .decision(let id, let d):
                 self.lastDecisions[id] = d
             case .sent(let id, let json):

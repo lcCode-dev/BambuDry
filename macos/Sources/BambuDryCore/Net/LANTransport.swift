@@ -5,7 +5,11 @@ import CocoaMQTT
 ///
 /// Wire format (verified against firmware):
 /// - Host: `<printer_ip>:8883`
-/// - TLS with self-signed cert (we accept it via the delegate trust callback)
+/// - TLS. The printer cert is not publicly trusted, so the socket evaluates
+///   trust manually. The leaf SPKI SHA-256 must match the pin saved for this
+///   serial before MQTT CONNECT is sent. The app never pins a key by itself;
+///   the user confirms it. A different key refuses the handshake, so the
+///   LAN access code is not sent.
 /// - MQTT v3.1.1, username "bblp", password = LAN access code
 /// - Subscribe `device/<serial>/report`, publish `device/<serial>/request`
 public final class LANTransport: @unchecked Sendable {
@@ -36,6 +40,10 @@ public final class LANTransport: @unchecked Sendable {
         case notConnected
         case publishFailed
         case decodeFailed(Error)
+        /// `presentedFingerprint` is empty when the peer certificate could not be read.
+        /// `firstUse` is true when no pin is saved for this serial yet.
+        case untrustedCertificate(presentedFingerprint: String, firstUse: Bool)
+        case certificatePinUnavailable
         public var description: String {
             switch self {
             case .connectFailed(let ack): return "MQTT connect failed: \(ack)"
@@ -44,6 +52,16 @@ public final class LANTransport: @unchecked Sendable {
             case .notConnected:           return "MQTT not connected"
             case .publishFailed:          return "MQTT publish failed"
             case .decodeFailed(let err):  return "Report decode failed: \(err)"
+            case .untrustedCertificate(let presented, let firstUse):
+                if presented.isEmpty {
+                    return "Printer TLS certificate could not be read; refusing to send the access code"
+                }
+                if firstUse {
+                    return "Printer TLS certificate \(presented) is not trusted yet; refusing to send the access code"
+                }
+                return "Printer TLS certificate \(presented) does not match the one previously trusted for this serial. Refusing to send the access code. Pass --trust-certificate \(presented) after confirming the printer was reset."
+            case .certificatePinUnavailable:
+                return "Could not use the saved printer certificate pin; refusing to send the access code"
             }
         }
     }
@@ -55,7 +73,15 @@ public final class LANTransport: @unchecked Sendable {
 
     private let mqtt: CocoaMQTT
     private let queue = DispatchQueue(label: "BambuDry.LANTransport", qos: .utility)
+    private static let queueTokenKey = DispatchSpecificKey<UInt8>()
     private let bridge: MQTTBridge
+    private let pinStore: any PrinterCertificatePinStore
+    private let pinMode: PrinterCertificatePinMode
+    private let stateLock = NSLock()
+    /// Set on the socket thread when the handshake is refused. The initial
+    /// connect consumes it. A refusal during auto-reconnect is left here and
+    /// thrown once the report stream ends.
+    private var trustFailure: TransportError?
 
     private var connectContinuation: CheckedContinuation<Void, Error>?
     private var reportContinuation: AsyncStream<ReportEnvelope>.Continuation?
@@ -76,8 +102,14 @@ public final class LANTransport: @unchecked Sendable {
         }
     }
 
-    public init(config: Config) {
+    /// `pinMode` defaults to requiring a user-confirmed pin. `.trustOnFirstUse`
+    /// writes the first key into `pinStore`, which must not be the app store.
+    public init(config: Config,
+                pinStore: any PrinterCertificatePinStore = KeychainPrinterCertificatePinStore(),
+                pinMode: PrinterCertificatePinMode = .requireConfirmedPin) {
         self.config = config
+        self.pinStore = pinStore
+        self.pinMode = pinMode
         self.mqtt = CocoaMQTT(clientID: config.clientID,
                               host: config.host,
                               port: config.port)
@@ -90,9 +122,19 @@ public final class LANTransport: @unchecked Sendable {
         mqtt.autoReconnect = true
         mqtt.autoReconnectTimeInterval = 5
         mqtt.enableSSL = true
+        // This flag does not trust the peer. It asks CocoaMQTT to hand the
+        // certificate to `mqtt(_:didReceive:completionHandler:)` instead of
+        // applying the system CA store, which rejects printer certificates.
+        // The callback accepts the handshake only when the leaf key matches
+        // the saved pin.
         mqtt.allowUntrustCACertificate = true
         mqtt.delegate = bridge
         bridge.owner = self
+        queue.setSpecific(key: Self.queueTokenKey, value: 1)
+    }
+
+    deinit {
+        mqtt.autoReconnect = false
     }
 
     fileprivate func log(_ msg: String) { debugLog?("[LANTransport] \(msg)") }
@@ -115,21 +157,30 @@ public final class LANTransport: @unchecked Sendable {
         }
         // Belt-and-suspenders timeout in case CocoaMQTT silently drops the
         // socket without firing didConnectAck or didDisconnect.
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { try await connectTask() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(timeout + 5) * 1_000_000_000)
-                throw TransportError.connectTimedOut
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { try await connectTask() }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(timeout + 5) * 1_000_000_000)
+                    throw TransportError.connectTimedOut
+                }
+                try await group.next()
+                group.cancelAll()
             }
-            try await group.next()
-            group.cancelAll()
+        } catch {
+            if let failure = takeTrustFailure() {
+                throw failure
+            }
+            throw error
         }
     }
 
     /// AsyncStream of decoded report envelopes. Call exactly once per transport.
     public func reportStream() -> AsyncStream<ReportEnvelope> {
         AsyncStream { continuation in
-            self.queue.async {
+            // Install before returning so a trust refusal that arrives as soon
+            // as the caller starts reading can finish this continuation.
+            self.syncOnQueue {
                 self.reportContinuation = continuation
             }
             continuation.onTermination = { [weak self] _ in
@@ -159,16 +210,29 @@ public final class LANTransport: @unchecked Sendable {
         }
     }
 
-    fileprivate func handleDisconnect(error: Error?) {
+    func handleDisconnect(error: Error?) {
         queue.async {
             let msg = error?.localizedDescription ?? "no-error"
             self.log("DISCONNECT \(msg)")
             self.connected = false
             // If we're mid-connect, surface the disconnect as a failure.
+            // A refused certificate wins over the generic socket error so the
+            // access code is reported as withheld, not as a dropped socket.
             if let cont = self.connectContinuation {
                 self.connectContinuation = nil
-                cont.resume(throwing: TransportError.socketDisconnected(msg))
+                cont.resume(throwing: self.takeTrustFailure()
+                    ?? TransportError.socketDisconnected(msg))
+                return
             }
+            // Auto-reconnect refused the peer after CONNACK had already
+            // cleared the connect continuation. End the report stream so
+            // Orchestrator.run() can throw the trust error. Leave the failure
+            // stored for that throw. An ordinary drop keeps the stream open
+            // so CocoaMQTT can reconnect.
+            guard self.hasTrustFailure() else { return }
+            let continuation = self.reportContinuation
+            self.reportContinuation = nil
+            continuation?.finish()
         }
     }
 
@@ -222,24 +286,99 @@ public final class LANTransport: @unchecked Sendable {
         if mid < 0 { throw TransportError.publishFailed }
         return body
     }
+
+    // MARK: - TLS pin
+
+    /// Called from CocoaMQTT's trust callback, before CONNECT is written.
+    func acceptPeerTrust(_ trust: SecTrust) -> Bool {
+        let decision = PrinterTLSPin.evaluate(
+            certificateDER: PrinterTLSPin.leafCertificateDER(in: trust),
+            serial: config.serial,
+            store: pinStore,
+            mode: pinMode)
+        switch decision {
+        case .accept, .acceptAndPin:
+            clearTrustFailure()
+            log("TLS certificate accepted")
+            return true
+        case .needsConfirmation(let fingerprint):
+            refuseTrust(.untrustedCertificate(presentedFingerprint: fingerprint, firstUse: true))
+            return false
+        case .rejectMismatch(let presented, _):
+            refuseTrust(.untrustedCertificate(presentedFingerprint: presented, firstUse: false))
+            return false
+        case .rejectUnreadable:
+            refuseTrust(.untrustedCertificate(presentedFingerprint: "", firstUse: false))
+            return false
+        case .rejectPinUnavailable:
+            refuseTrust(.certificatePinUnavailable)
+            return false
+        }
+    }
+
+    private func refuseTrust(_ error: TransportError) {
+        stateLock.lock()
+        trustFailure = error
+        stateLock.unlock()
+        mqtt.autoReconnect = false
+        log("TLS certificate rejected")
+    }
+
+    private func clearTrustFailure() {
+        stateLock.lock()
+        trustFailure = nil
+        stateLock.unlock()
+    }
+
+    private func takeTrustFailure() -> TransportError? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let failure = trustFailure
+        trustFailure = nil
+        return failure
+    }
+
+    private func hasTrustFailure() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return trustFailure != nil
+    }
+
+    /// Throws a trust refusal that happened after the initial connect returned.
+    func rethrowTrustFailure() throws {
+        if let failure = takeTrustFailure() {
+            throw failure
+        }
+    }
+
+    /// Runs after work already queued on the transport queue.
+    func waitForTransportQueue() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { cont.resume() }
+        }
+    }
+
+    private func syncOnQueue(_ work: () -> Void) {
+        if DispatchQueue.getSpecific(key: Self.queueTokenKey) != nil {
+            work()
+        } else {
+            queue.sync(execute: work)
+        }
+    }
 }
 
 // MARK: - MQTTBridge
 //
-// CocoaMQTT's trust callback (for self-signed certs) is only available via the
-// delegate protocol. We implement the protocol with no-ops for everything we
-// already handle via block callbacks, plus the trust callback that auto-accepts
-// the printer's self-signed cert.
+// CocoaMQTT delivers the peer trust decision only through this delegate.
+// Returning true is what allows MQTT CONNECT — and therefore the access
+// code — to be written. An absent owner fails closed.
 
 private final class MQTTBridge: NSObject, CocoaMQTTDelegate {
     weak var owner: LANTransport?
 
     func mqtt(_ mqtt: CocoaMQTT, didReceive trust: SecTrust, completionHandler: @escaping (Bool) -> Void) {
-        // Bambu printers ship with self-signed certs. Accept any cert presented
-        // by the host we explicitly typed in. We trust the LAN endpoint, not
-        // the cert chain.
-        owner?.log("TLS trust auto-accepted")
-        completionHandler(true)
+        let accept = owner?.acceptPeerTrust(trust) ?? false
+        completionHandler(accept)
     }
 
     func mqtt(_ mqtt: CocoaMQTT, didConnectAck ack: CocoaMQTTConnAck) {

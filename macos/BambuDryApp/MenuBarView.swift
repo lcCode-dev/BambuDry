@@ -32,7 +32,9 @@ struct MenuBarView: View {
 
             Divider().padding(.vertical, 4)
 
-            if !model.isConfigured {
+            if let pending = model.pendingCertificateTrust {
+                certificateTrustPrompt(pending)
+            } else if !model.isConfigured {
                 PrinterSetupView()
                     .padding(12)
             } else if model.snapshots.isEmpty {
@@ -91,6 +93,35 @@ struct MenuBarView: View {
         return Text(text)
             .font(.caption)
             .foregroundStyle(color)
+    }
+
+    private func certificateTrustPrompt(_ pending: AppModel.PendingCertificateTrust) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Confirm printer certificate", systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline.bold())
+                .foregroundStyle(.orange)
+            Text(promptText(pending))
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(pending.presentedFingerprint)
+                .font(.caption2.monospaced())
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Trust this certificate") {
+                    model.trustPendingCertificate()
+                }
+            }
+        }
+        .padding(12)
+    }
+
+    private func promptText(_ pending: AppModel.PendingCertificateTrust) -> String {
+        if pending.firstUse {
+            return "Confirm this is your printer before BambuDry sends the LAN access code. \(pending.host) presented this TLS certificate for serial \(pending.serial)."
+        }
+        return "The TLS certificate for serial \(pending.serial) changed. BambuDry sends the LAN access code to \(pending.host) only after you trust the certificate below. Do that only after a printer reset or a board replacement."
     }
 
     private var emptyState: some View {

@@ -21,6 +21,8 @@ struct Args {
     var temp: Int = 45
     var runDuringPrint: Bool = false
     var minutes: Int? = nil
+    /// Replace the saved printer-certificate pin before connecting.
+    var trustFingerprint: String? = nil
 
     static func parse(_ argv: [String]) -> Args {
         var a = Args()
@@ -47,6 +49,7 @@ struct Args {
             case "--low":           a.low  = Int(next()) ?? a.low
             case "--temp":          a.temp = Int(next()) ?? a.temp
             case "--minutes":       a.minutes = Int(next())
+            case "--trust-certificate": a.trustFingerprint = next()
             case "-h", "--help":
                 print(usage)
                 exit(0)
@@ -74,15 +77,35 @@ Usage:
                [--temp <°C>]           (default: 45)
                [--during-print]        (default: off)
                [--minutes <N>]         (default: run until Ctrl-C)
+               [--trust-certificate <sha256>]
+                                   Replace the CLI's printer certificate pin.
+                                   64 hex digits; colons are optional.
+                                   Required after the printer certificate changes.
+                                   Does not approve the key for the menu-bar app.
 """
 
 let args = Args.parse(CommandLine.arguments)
+
+// Separate from the app pin. Trust-on-first-use here must not become the
+// confirmation the menu bar skips its prompt for.
+let certificatePins = KeychainPrinterCertificatePinStore(
+    service: KeychainPrinterCertificatePinStore.cliService,
+    label: "BambuDry CLI printer certificate")
+
+if let fingerprint = args.trustFingerprint {
+    do {
+        try certificatePins.saveFingerprint(fingerprint, forSerial: args.serial!)
+    } catch {
+        FileHandle.standardError.write(Data("[bambudry] \(error)\n".utf8))
+        exit(2)
+    }
+}
 
 let transport = LANTransport(config: .init(
     host: args.ip!,
     serial: args.serial!,
     accessCode: args.code!
-))
+), pinStore: certificatePins, pinMode: .trustOnFirstUse)
 transport.debugLog = { msg in print(msg) }
 
 let settings = AutoDrySettings(enabled: args.enabled,
